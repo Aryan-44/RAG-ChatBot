@@ -1,14 +1,8 @@
 import os
 from dotenv import load_dotenv
-from langchain_groq import ChatGroq
 import streamlit as st
 import tempfile
 import time
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import PyPDFLoader, CSVLoader, TextLoader, Docx2txtLoader, UnstructuredExcelLoader, UnstructuredURLLoader
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_community.vectorstores import FAISS
-from langchain_classic.prompts import PromptTemplate
 load_dotenv()
 
 api_key = None
@@ -32,11 +26,23 @@ if not api_key:
     st.error("API Key not found. Please set 'GROQ_API_KEY' in .env locally or in Streamlit Secrets on the cloud.")
     st.stop()
 
-llm = ChatGroq(
-    model = "llama-3.3-70b-versatile",
-    groq_api_key=api_key,
-    temperature=0.5
-)
+@st.cache_resource
+def load_embeddings():
+    from langchain_huggingface import HuggingFaceEmbeddings
+
+    return HuggingFaceEmbeddings(
+        model_name="sentence-transformers/all-MiniLM-L6-v2"
+    )
+
+@st.cache_resource
+def load_llm(key):
+    from langchain_groq import ChatGroq
+
+    return ChatGroq(
+        model="openai/gpt-oss-120b",
+        groq_api_key=key,
+        temperature=0.5
+    )
 
 st.title("ARYAN GPT")
 st.write("Place any type of data, and chat with RAG Chatbot and clarify your doubts.")
@@ -56,16 +62,11 @@ button = st.button("Submit")
 
 main_placeholder = st.empty()
 
-embeddings = HuggingFaceEmbeddings(
-        model_name = 'sentence-transformers/all-MiniLM-L6-v2'
-    )
-
-
 if button:
 
     all_documents = []
 
-    for file in uploaded_files:
+    for file in uploaded_files or []:
 
         with tempfile.NamedTemporaryFile(
             delete = False,
@@ -76,6 +77,8 @@ if button:
             temp_path = tmp_file.name
 
             if file.name.endswith(".pdf"):
+                from langchain_community.document_loaders import PyPDFLoader
+
                 loader = PyPDFLoader(temp_path)
                 main_placeholder.text("Loading data...")
                 data = loader.load()
@@ -84,6 +87,8 @@ if button:
                 all_documents.extend(data)
 
             elif file.name.endswith(".docx"):
+                from langchain_community.document_loaders import Docx2txtLoader
+
                 loader =  Docx2txtLoader(temp_path)
                 main_placeholder.text("Loading data...")
                 data = loader.load()
@@ -92,6 +97,8 @@ if button:
                 all_documents.extend(data)
 
             elif file.name.endswith(".txt"):
+                from langchain_community.document_loaders import TextLoader
+
                 loader =  TextLoader(temp_path)
                 main_placeholder.text("Loading data...")
                 data = loader.load()
@@ -100,6 +107,8 @@ if button:
                 all_documents.extend(data)
 
             elif file.name.endswith(".csv"):
+                from langchain_community.document_loaders import CSVLoader
+
                 loader =  CSVLoader(temp_path)
                 main_placeholder.text("Loading data...")
                 data = loader.load()
@@ -108,6 +117,8 @@ if button:
                 all_documents.extend(data)
 
             elif file.name.endswith(".xlsx"):
+                from langchain_community.document_loaders import UnstructuredExcelLoader
+
                 loader =  UnstructuredExcelLoader(temp_path)
                 main_placeholder.text("Loading data...")
                 data = loader.load()
@@ -116,35 +127,38 @@ if button:
                 all_documents.extend(data)
 
     if url:
+        from langchain_community.document_loaders import UnstructuredURLLoader
+
         loader = UnstructuredURLLoader(urls = [url])
         main_placeholder.text("Loading data...")
         data = loader.load()
         for doc in data:
-                    doc.metadata["file_name"] = file.name
+            doc.metadata["file_name"] = url
         all_documents.extend(data)
 
-    # st.write(len(all_documents))
-    # st.write(all_documents[0].metadata)
-    # st.write(all_documents[0].page_content[:200])
+    if all_documents:
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-    text_splitter = RecursiveCharacterTextSplitter(
-        separators=["\n\n", "\n", ".", ","," "],
-        chunk_size=1000,
-        chunk_overlap=200
-    )
-    main_placeholder.text("Splitting data into chunks...")
-    docs = text_splitter.split_documents(all_documents)
+        text_splitter = RecursiveCharacterTextSplitter(
+            separators=["\n\n", "\n", ".", ","," "],
+            chunk_size=1000,
+            chunk_overlap=200
+        )
+        main_placeholder.text("Splitting data into chunks...")
+        docs = text_splitter.split_documents(all_documents)
 
-    # st.write(f"Original Documents: {len(all_documents)}")
-    # st.write(f"Chunks Created: {len(docs)}")
-    # st.write(docs[0].page_content[:300])
+        main_placeholder.text("Loading embedding model...")
+        embeddings = load_embeddings()
+        from langchain_community.vectorstores import FAISS
 
-    vector_store = FAISS.from_documents(docs, embeddings)
-    main_placeholder.text("Embedding Vector Started Building...")
-    time.sleep(2)
+        vector_store = FAISS.from_documents(docs, embeddings)
+        main_placeholder.text("Embedding vector started building...")
+        time.sleep(2)
 
-    vector_store.save_local("faiss_index")
-    main_placeholder.text("Vector database saved successfully!")
+        vector_store.save_local("faiss_index")
+        main_placeholder.text("Vector database saved successfully!")
+    else:
+        st.warning("Upload at least one supported document or provide a URL.")
 
 for message in st.session_state.messages:
 
@@ -154,6 +168,9 @@ for message in st.session_state.messages:
 query = st.chat_input("Ask anything...")
 
 if query:
+    with st.spinner("Loading chat model..."):
+        llm = load_llm(api_key)
+        from langchain_classic.prompts import PromptTemplate
 
     st.session_state.messages.append(
         {
@@ -170,6 +187,10 @@ if query:
         chat_history += f"{msg['role']}: {msg['content']}\n"
 
     if os.path.exists("faiss_index"):
+
+        with st.spinner("Loading document search..."):
+            embeddings = load_embeddings()
+        from langchain_community.vectorstores import FAISS
 
         vectorstore = FAISS.load_local(
             "faiss_index",
